@@ -26,7 +26,7 @@ import scanpy as sc
 sys.path.insert(1, '/allen/programs/celltypes/workgroups/rnaseqanalysis/dyuan/tool/transcriptomic_clustering/')
 import transcriptomic_clustering as tc
 from transcriptomic_clustering.de_all_pairs import (
-    select_top_pos_markers_ds, select_pos_markers_ds
+    select_top_pos_markers_ds, select_pos_markers_ds, select_markers_pair_group_ds
 )
 
 # Everything this script writes goes under OUT_DIR (the parquet datasets, the marker cache, the
@@ -99,21 +99,22 @@ summary = tc.read_de_pairs(DE_SUMMARY)
 print(summary.nsmallest(10, 'score'))                              # most-similar pairs
 one_pair = tc.read_de_pairs(DE_PARQUET, pairs=[('3', '17')])     # per-gene detail for one pair
 
-# ---- cluster markers, via the ported scrattch.bigcat functions -----------------------------------
-# (docs/tests_aligning_to_bigcat/7_marker_queries_R_vs_python.md)
+# ---- marker queries: read the DE_PARQUET written above, no new DE is computed --------------------
+# Three queries, three functions (all validated against R: docs/tests_aligning_to_bigcat/7_*.md).
 all_clusters = list(cluster_assignments.keys())
 
-# top-N positive markers per cluster (R select_top_pos_markers_ds; 428/428 identical to R)
+# query 1 -- top markers per cluster: the 3 genes most often top-ranked when the cluster is compared
+# with every other cluster. Fixed size (n_markers per cluster).
 top_markers = select_top_pos_markers_ds(DE_PARQUET, clusters=all_clusters, n_markers=3)
 # write the top markers to csv: one row per cluster, genes comma-joined in rank order
 # (reading it back: end of script)
 pd.Series({c: ','.join(g) for c, g in top_markers.items()}, name='markers') \
   .rename_axis('cl').to_csv(os.path.join(OUT_DIR, 'cluster_top_markers.csv'))
 
-# combo markers (R select_pos_markers_ds): keeps adding genes until every cluster-vs-other comparison
-# is covered n_markers times. Set as in yzizhen/joint_analysis/wb_multi/select_combo_markers.R.
-# Validated against R on all 428 clusters with this cl_means / lfc_th setup: 428/428 identical sets
-# (docs/tests_aligning_to_bigcat/7_marker_queries_R_vs_python.md).
+# query 2 -- combo markers per cluster: a small gene set that separates it from EVERY other cluster,
+# not just most -- starts from the top marker, then adds genes for the comparisons still uncovered.
+# Variable size.
+# Settings follow the production run yzizhen/joint_analysis/wb_multi/select_combo_markers.R.
 pos_markers = select_pos_markers_ds(
     DE_PARQUET,
     clusters=all_clusters,      # R cl: the comparison set. Within-subclass markers: that subclass's clusters
@@ -130,6 +131,38 @@ pos_markers = select_pos_markers_ds(
 # write the combo markers to csv: same layout, genes in pick order
 pd.Series({c: ','.join(g) for c, g in pos_markers.items()}, name='markers') \
   .rename_axis('cl').to_csv(os.path.join(OUT_DIR, 'cluster_combo_markers.csv'))
+
+# query 3 -- subclass markers, from the same cluster-level DE: a subclass is treated as a group of
+# clusters (g1) and compared with the other clusters of its class (g2); a marker must hold for the
+# subclass's clusters against those. No subclass-level DE run is needed.
+# Follows yzizhen/joint_analysis/wb/subclass.markers.R. Needs a cluster annotation table (R cl.df)
+# with columns cl, subclass_id_label, class_label.
+cl_df = pd.read_csv('/path/to/cluster_annotation.csv', dtype={'cl': str})
+cl_df = cl_df[cl_df['cl'].isin(all_clusters)]
+subclass_markers = {}
+for sb, grp in cl_df.groupby('subclass_id_label'):
+    g1 = list(grp['cl'])
+    cls = grp['class_label'].iloc[0]
+    g2 = [c for c in cl_df.loc[cl_df['class_label'] == cls, 'cl'] if c not in g1]   # same class
+    if not g2:
+        g2 = [c for c in all_clusters if c not in g1]                                # R fallback: all others
+    # candidates: genes expressed (mean >= 1.5 log2) in >= 60 % of the subclass's clusters
+    cand = set(means.columns[(means.loc[g1] >= 1.5 * np.log(2)).mean(axis=0) >= 0.6])
+    # seed: a gene named in the subclass label, if any (R default.markers); else the function's top-1
+    seed = [g for g in sb.split() if g in cand] or None
+    subclass_markers[sb] = select_markers_pair_group_ds(
+        DE_PARQUET, g1, g2,
+        genes=cand,
+        n_markers=1,
+        select_sign=('up',),
+        max_genes=5,                # R max.genes=5
+        default_markers=seed,
+        cl_means=means,             # clusters x genes, ln
+        lfc_th=2 * np.log(2),       # R lfc.th=2 (log2)
+    )
+# write the subclass markers to csv: same layout, keyed by subclass
+pd.Series({sb: ','.join(g) for sb, g in subclass_markers.items()}, name='markers') \
+  .rename_axis('subclass').to_csv(os.path.join(OUT_DIR, 'subclass_markers.csv'))
 
 # ---- reading a marker csv back into {cluster: [gene, ...]} (same code for either file) -------------
 # dtype keeps labels as strings ('1', not 1); an empty marker list is saved as a blank field.
